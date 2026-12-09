@@ -7163,7 +7163,6 @@ bool Verifier::q4lp_commit_slot(int slot, const int32_t* toks, int count, int64_
     }
     q.produced = produced + count;
     q.max_new = max_new;
-    q.rows += (uint64_t) count;
     return true;
 }
 
