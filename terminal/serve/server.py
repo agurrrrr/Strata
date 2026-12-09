@@ -925,6 +925,7 @@ class StrataEngine:
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
+        self.q4lp_batch = False          # a --batch slot carries its request's language policy (READY ... q4lp)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -1012,6 +1013,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.q4lp_batch = "q4lp" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -6083,7 +6085,8 @@ class Service:
                     if isinstance(_t.get("name"), str): _t_names.append(_t["name"])
                     elif isinstance(_t.get("function"), dict) and isinstance(_t["function"].get("name"), str): _t_names.append(_t["function"]["name"])
             _reg_tools = frozenset(_t_names)
-            _eng_ok = isinstance(self.engine, StrataEngine) and not getattr(self.engine, "batch", 0) and not getattr(self.engine, "split_engine", False)
+            _eng_ok = isinstance(self.engine, StrataEngine) and not getattr(self.engine, "split_engine", False) and \
+                (not getattr(self.engine, "batch", 0) or getattr(self.engine, "q4lp_batch", False))
             _qplan, _qguard = _q4lp_admit_and_guard(req, messages, operator_enabled=_q4lp_operator_enabled(), engine_certified=_eng_ok, registered_tools=_reg_tools, tools_present=bool(tools))
             append_routing_telemetry(_qplan, tools_present=bool(tools), n_tools=len(tools or []), n_messages=len(messages))
             req["_strata_lang_header"] = _qplan.header_value

@@ -267,6 +267,480 @@ def _patch_generate_ver_run(src: str) -> str:
     )
 
 
+def _patch_verify_hpp(src: str) -> str:
+    """Q4LP per-slot (--batch) policy: the Verifier's slot state and its four methods (verify.hpp)."""
+    fwd = (
+        "namespace qwen4::policy { struct CompiledPolicy; }   // Q4LP: the compiled language-policy table (qwen4_strata_bridge.hpp)\n\n"
+        "namespace strata::core {"
+    )
+    methods = r'''    // ---- Q4LP: a slot's language policy in the --batch windows.  A request admitted to a slot starts its reply in a
+    // window of that slot, so the policy masks each of the slot's rows and its DFA state advances with the tokens the
+    // window emits (the picks), exactly as the solo path's WindowScope / commit_barrier do for one stream.  State and
+    // masking live on the stage that samples (the last one), where sample_rows draws the rows.  A slot without a
+    // policy is left untouched: this is a no-op when the operator's policy is off.
+    bool set_slot_q4lp(int slot, const qwen4::policy::CompiledPolicy* policy, uint16_t state, int64_t produced,
+                       int64_t max_new, int64_t partial, const std::vector<uint32_t>& allow, float mthr, float margin);
+    void clear_slot_q4lp(int slot);
+    bool slot_q4lp_active(int slot) const;
+    /// Advances `slot`'s policy by the window's accepted picks (`count` tokens from row `toks`).  False: the policy
+    /// rejected them, and the caller ends the slot without emitting anything.
+    bool q4lp_commit_slot(int slot, const int32_t* toks, int count, int64_t produced, int64_t max_new);
+'''
+    state = r'''    // Q4LP: the slot's language policy in the batch windows (set_slot_q4lp; empty when none has one)
+    struct Q4lpSlotState {
+        const qwen4::policy::CompiledPolicy* policy = nullptr;
+        uint16_t state = 0;
+        int64_t produced = 0, max_new = 0, partial = 0;
+        std::vector<uint32_t> allow;
+        float mthr = 0.0f, margin = 0.5f;
+        bool failed = false;
+        uint64_t rows = 0;
+    };
+    std::vector<Q4lpSlotState> q4lp_slots_;
+'''
+    return _sub1(src, [
+        ("namespace strata::core {\n\nclass PeerExperts;", fwd + "\n\nclass PeerExperts;"),
+        ("        if (next_) next_->set_slot_history(slot, tail, n);\n    }\n    const int32_t* batch_out() const { return b_out_; }",
+         "        if (next_) next_->set_slot_history(slot, tail, n);\n    }\n" + methods +
+         "    const int32_t* batch_out() const { return b_out_; }"),
+        ("    std::vector<std::vector<int32_t>> slot_tail_;        ///< per slot: its reply tail for the penalty window (set_slot_history)\n    int32_t* slot_hist_d_ = nullptr;",
+         "    std::vector<std::vector<int32_t>> slot_tail_;        ///< per slot: its reply tail for the penalty window (set_slot_history)\n" + state +
+         "    int32_t* slot_hist_d_ = nullptr;"),
+    ], "engine/include/strata/core/verify.hpp")
+
+
+def _patch_verify_slot_policy(src: str) -> str:
+    """Q4LP per-slot policy in the batch sampler: mask a slot's rows, draw them strictly, guard the picks (verify.cpp)."""
+    old_sample = r'''    const OnDevice on_device(device_);
+    using strata::kernels::SamplerSlotRow;
+    constexpr int kSlotHistMax = 4096;
+    std::vector<SamplerSlotRow> draws;
+    draws.reserve(S);
+    int max_hlen = 0;
+    for (int t = 0; t < S; ++t) {
+        auto sp = slot_sp_[(size_t) last_rows_[t]];
+        const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !sp.logit_bias) continue;
+        sp.counter = (uint64_t) last_pos_b_[t];
+        if (!pen) sp.penalty_last_n = 0;
+        else max_hlen = std::max(max_hlen, std::min(sp.penalty_last_n, kSlotHistMax));
+        SamplerSlotRow row{}; row.params = sp; row.logits_row = t; row.out_idx = t;
+        draws.push_back(row);
+    }
+    if (draws.empty()) return true;'''
+    new_sample = r'''    const OnDevice on_device(device_);
+    using strata::kernels::SamplerSlotRow;
+    constexpr int kSlotHistMax = 4096;
+    std::vector<SamplerSlotRow> draws;
+    std::vector<int> draw_of((size_t) S, -1);
+    draws.reserve(S);
+    int max_hlen = 0;
+    for (int t = 0; t < S; ++t) {
+        const int qb = last_rows_[t];
+        const bool q4lp = qb >= 0 && qb < (int) q4lp_slots_.size() && q4lp_slots_[(size_t) qb].policy != nullptr;
+        auto sp = slot_sp_[(size_t) last_rows_[t]];
+        const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        if (!q4lp && (sp.greedy || sp.temperature <= 0.0f) && !pen && !sp.logit_bias) continue;
+        sp.counter = (uint64_t) last_pos_b_[t];
+        if (q4lp) sp.q4lp_strict = true;   // the row's draw keeps the strict empty-support sentinel (-1)
+        if (!pen) sp.penalty_last_n = 0;
+        else max_hlen = std::max(max_hlen, std::min(sp.penalty_last_n, kSlotHistMax));
+        SamplerSlotRow row{}; row.params = sp; row.logits_row = t; row.out_idx = t;
+        draw_of[(size_t) t] = (int) draws.size();
+        draws.push_back(row);
+    }
+    if (draws.empty()) return true;'''
+    old_tail = r'''    ensure_full_logits(S, false);
+    std::vector<SamplerSlotRow> sampled;
+    sampled.reserve(draws.size());
+    for (const auto& row : draws) {
+        if (row.params.greedy || row.params.temperature <= 0.0f)
+            strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
+                                          row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
+        else sampled.push_back(row);
+    }
+    if (!sampled.empty() && !strata::kernels::sample_tokens_slots(head_logits_, (int) n_vocab_, sampled.data(),
+                                                                  (int) sampled.size(), m_out_, cs_)) {
+        for (const auto& row : sampled)
+            strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
+                                          row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+    return true;'''
+    new_tail = r'''    ensure_full_logits(S, false);
+    std::vector<SamplerSlotRow> sampled;
+    sampled.reserve(draws.size());
+    // Q4LP: a slot with a language policy has its rows masked by the policy's DFA before they are drawn, and the picks
+    // are guarded so an empty valid support becomes -1 instead of token 0 (the slot then ends without emitting).  The
+    // mask kernel keeps its per-row statistics in one device buffer, so a slot's mask, draws and guard are issued
+    // together; the rows of a slot are contiguous in a window.  Strict draws are scalar: sample_tokens keeps the
+    // sentinel, the split sampler does not.
+    for (int t = 0; t < S;) {
+        const int b = last_rows_[t];
+        int f = t;
+        while (t < S && last_rows_[t] == b) ++t;
+        if (b < 0 || b >= (int) q4lp_slots_.size() || q4lp_slots_[(size_t) b].policy == nullptr) continue;
+        Q4lpSlotState& q = q4lp_slots_[(size_t) b];
+        const int n = t - f;
+        if (q.failed) {   // a previous window of this slot already broke the policy: nothing more is drawn from it
+            for (int r = f; r < t; ++r) ((volatile int32_t*) h_out_)[r] = -1;
+            continue;
+        }
+        const qwen4::policy::CompiledPolicy& pol = *q.policy;
+        auto w = qwen4::strata_bridge::preview_window(pol, q.state, last_tokens_ + f, n, false, q.produced, q.max_new,
+                                                      q.mthr, &q.allow, q.margin, nullptr);
+        int row_slots[16] = {};
+        std::vector<uint32_t> custom;
+        int ncustom = 0;
+        qwen4::strata_bridge::prepare_window_slots(w, row_slots, custom, ncustom);
+        const auto& roots = qwen4::strata_bridge::get_root_full_masks_u32(pol, &q.allow);
+        const int w32 = (int) (pol.bit_words * 2);
+        const auto* tbits = reinterpret_cast<const uint32_t*>(pol.target_script_bits.data());
+        if (!strata::kernels::q4lp_mask_head_logits_gpu(
+                head_logits_ + (size_t) f * (size_t) n_vocab_, n, (int) n_vocab_, w32,
+                qwen4::strata_bridge::compute_policy_cache_key(&pol, &q.allow), roots.data(),
+                (int) std::min<uint32_t>(pol.dfa.num_roots, 4u), tbits, row_slots,
+                custom.empty() ? nullptr : custom.data(), ncustom, q.mthr, q.margin, cs_)) {
+            err = "q4lp: the GPU mask failed in a batch window";
+            return false;
+        }
+        for (int r = f; r < t; ++r) {
+            const int di = draw_of[(size_t) r];
+            if (di < 0) continue;
+            const auto& row = draws[(size_t) di];
+            strata::kernels::sample_tokens(head_logits_ + (size_t) r * (size_t) n_vocab_, 1, (int) n_vocab_,
+                                           row.history, row.history_len, row.params, m_out_ + r, cs_);
+        }
+        if (!strata::kernels::q4lp_sentinel_guard_and_reset_gpu(m_out_ + f, n, q.mthr, q.margin, cs_)) {
+            err = "q4lp: the sentinel guard failed in a batch window";
+            return false;
+        }
+        q.rows += (uint64_t) n;
+    }
+    for (const auto& row : draws) {
+        if (row.params.q4lp_strict) continue;   // drawn above, under its slot's policy
+        if (row.params.greedy || row.params.temperature <= 0.0f)
+            strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
+                                          row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
+        else sampled.push_back(row);
+    }
+    if (!sampled.empty() && !strata::kernels::sample_tokens_slots(head_logits_, (int) n_vocab_, sampled.data(),
+                                                                  (int) sampled.size(), m_out_, cs_)) {
+        for (const auto& row : sampled)
+            strata::kernels::sample_tokens(head_logits_ + (size_t) row.logits_row * n_vocab_, 1, (int) n_vocab_,
+                                          row.history, row.history_len, row.params, m_out_ + row.out_idx, cs_);
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+    for (const auto& row : draws) if (row.params.q4lp_strict) {
+        const int b = last_rows_[row.logits_row];
+        if (b < 0 || b >= (int) q4lp_slots_.size()) continue;
+        if (((volatile int32_t*) h_out_)[row.out_idx] < 0) q4lp_slots_[(size_t) b].failed = true;   // empty support / non-finite
+    }
+    return true;'''
+    methods = r'''// ---- Q4LP: a slot's language policy in the --batch windows (see verify.hpp).  The state lives on the stage that
+// samples (the last one): the masking and the draws happen there, and the DFA advances with the tokens the window
+// emits.  A slot without a policy is untouched, so the default path (no policy, or policy off) is byte-identical.
+bool Verifier::set_slot_q4lp(int slot, const qwen4::policy::CompiledPolicy* policy, uint16_t state, int64_t produced,
+                             int64_t max_new, int64_t partial, const std::vector<uint32_t>& allow, float mthr, float margin) {
+    if (next_ != nullptr) return next_->set_slot_q4lp(slot, policy, state, produced, max_new, partial, allow, mthr, margin);
+    if (slot < 0) return false;
+    if (q4lp_slots_.size() < slots_.size()) q4lp_slots_.resize(slots_.size());
+    if (slot >= (int) q4lp_slots_.size()) return false;
+    Q4lpSlotState& q = q4lp_slots_[(size_t) slot];
+    q = Q4lpSlotState{};
+    q.policy = policy;
+    q.state = policy != nullptr ? state : 0;
+    q.produced = produced;
+    q.max_new = max_new;
+    q.partial = partial;
+    q.allow = allow;
+    q.mthr = mthr;
+    q.margin = margin;
+    return true;
+}
+
+void Verifier::clear_slot_q4lp(int slot) {
+    if (next_ != nullptr) { next_->clear_slot_q4lp(slot); return; }
+    if (slot < 0 || slot >= (int) q4lp_slots_.size()) return;
+    Q4lpSlotState& q = q4lp_slots_[(size_t) slot];
+    if (q.policy != nullptr && q.rows > 0)
+        std::fprintf(stderr, "strata batch: q4lp slot %d: %llu row(s) masked (mthr=%.2f)\n", slot,
+                     (unsigned long long) q.rows, (double) q.mthr);
+    q = Q4lpSlotState{};
+}
+
+bool Verifier::slot_q4lp_active(int slot) const {
+    if (next_ != nullptr) return next_->slot_q4lp_active(slot);
+    return slot >= 0 && slot < (int) q4lp_slots_.size() && q4lp_slots_[(size_t) slot].policy != nullptr;
+}
+
+bool Verifier::q4lp_commit_slot(int slot, const int32_t* toks, int count, int64_t produced, int64_t max_new) {
+    if (next_ != nullptr) return next_->q4lp_commit_slot(slot, toks, count, produced, max_new);
+    if (slot < 0 || slot >= (int) q4lp_slots_.size()) return true;
+    Q4lpSlotState& q = q4lp_slots_[(size_t) slot];
+    if (q.policy == nullptr) return true;
+    if (q.failed || count < 1) { q.failed = true; return false; }
+    const qwen4::policy::Status st = qwen4::strata_bridge::commit_barrier(*q.policy, q.state, toks, count, produced,
+                                                                          max_new, q.partial,
+                                                                          q.allow.empty() ? nullptr : &q.allow);
+    if (st != qwen4::policy::STATUS_OK) {
+        std::fprintf(stderr, "strata batch: q4lp slot %d: the language policy rejected the window's tokens (status %d); "
+                             "the slot ends without emitting them\n", slot, (int) st);
+        q.failed = true;
+        return false;
+    }
+    q.produced = produced + count;
+    q.max_new = max_new;
+    q.rows += (uint64_t) count;
+    return true;
+}
+
+'''
+    anchor_end = r'''    slot_sp_[(size_t) slot].logit_bias = slot_bias_dev_[(size_t) slot];
+    return true;
+}
+
+// One batch row's draw inputs:'''
+    return _sub1(src, [
+        (old_sample, new_sample),
+        (old_tail, new_tail),
+        (anchor_end, "    slot_sp_[(size_t) slot].logit_bias = slot_bias_dev_[(size_t) slot];\n    return true;\n}\n\n" + methods +
+                     "// One batch row's draw inputs:"),
+    ], "engine/src/core/verify.cpp")
+
+
+def _patch_generate_slot_policy(src: str) -> str:
+    """Q4LP per-slot policy in the --batch windows (generate.cpp): admission, the pipelined verdicts and the policy budget."""
+    ready_old = '        std::printf("READY %lld stop hold holdb\\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)'
+    ready_new = '        std::printf("READY %lld stop hold holdb q4lp\\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold); "q4lp": a --batch slot carries its request\'s language policy (per-slot DFA)'
+    budget_old = r'''            std::vector<uint32_t> q4lp_extra_allow;
+            qwen4::strata_bridge::RequestTelemetry q4lp_tel;
+            if (!req_lang_profile.empty()) {
+                if (geni || req_prefill_only || req_bias_present || req_logprobs >= 0 || o.batch ||
+                    (use_mtp && mtp.coupled())) {
+                    std::printf("ERR lang_profile requires text path without batch/logprobs/logit_bias/coupled-mtp\n");
+                    continue;
+                }'''
+    budget_new = r'''            std::vector<uint32_t> q4lp_extra_allow;
+            // A --batch admission generates the reply's FIRST token on the solo path (max_new 1) and the rest in its
+            // slot: the policy's closing-distance budget is the request's own max_new, not this window's.
+            const int64_t q4lp_max_new = admit_slot >= 0 ? std::max<long long>(max_new, admit_max_new) : max_new;
+            qwen4::strata_bridge::RequestTelemetry q4lp_tel;
+            if (!req_lang_profile.empty()) {
+                // A --batch engine carries the policy per slot (set_slot_q4lp below): the reply's first token in the
+                // admission's solo window, the rest in the slot's own windows.  The solo path here is unchanged.
+                if (geni || req_prefill_only || req_bias_present || req_logprobs >= 0 ||
+                    (use_mtp && mtp.coupled())) {
+                    std::printf("ERR lang_profile requires text path without images/logprobs/logit_bias/coupled-mtp\n");
+                    continue;
+                }'''
+    barrier_old = r'''            const bool async_commit_active = batch_mtp && batch_async_commit;'''
+    barrier_new = r'''            // Q4LP: each slot's picks must be valid for its language policy before the window's rows are kept.  A
+            // rejection keeps only the row the window fed, emits nothing, and the slot ends below.
+            std::vector<char> q4lp_fail(bs.size(), 0);
+            for (int a = 0; a < A; ++a) {
+                const int b = active[a];
+                if (!ver.slot_q4lp_active(b)) continue;
+                if (!ver.q4lp_commit_slot(b, outb + first[a], keep[(size_t) b], bs[(size_t) b].produced,
+                                          bs[(size_t) b].max_new)) {
+                    q4lp_fail[(size_t) b] = 1;
+                    keep[(size_t) b] = 1;
+                }
+            }
+            const bool async_commit_active = batch_mtp && batch_async_commit;'''
+    step_tail_old = r'''                    sl.active = false;
+                    sl.cached = false;
+                    sl.checks.clear();
+                    nan_flush = true;
+                    continue;
+                }
+                for (int j = 0; j < keep[b]; ++j) {'''
+    step_tail_new = r'''                    sl.active = false;
+                    sl.cached = false;
+                    sl.checks.clear();
+                    ver.clear_slot_q4lp(b);
+                    nan_flush = true;
+                    continue;
+                }
+                if (q4lp_fail[(size_t) b]) {
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                    std::fprintf(stderr, "strata batch: q4lp slot %d ended at %lld/%lld (the policy kept the window out)\n",
+                                 b, (long long) sl.produced, (long long) sl.max_new);
+                    std::printf("BDONE %d %lld length %.1f\n", b, (long long) sl.produced, ms);
+                    sl.active = false;
+                    sl.cached = false;
+                    sl.checks.clear();
+                    ver.clear_slot_q4lp(b);
+                    continue;
+                }
+                for (int j = 0; j < keep[b]; ++j) {'''
+    step_fin_old = r'''                        sl.active = false;
+                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        prepare_finished_pad(b);
+                        break;'''
+    step_fin_new = r'''                        sl.active = false;
+                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        ver.clear_slot_q4lp(b);
+                        prepare_finished_pad(b);
+                        break;'''
+    blk_old = "            struct Blk { int b = 0, f = 0, n = 0, keep = 1; bool rd = false, ended = false; int32_t nx = 0; };"
+    blk_new = "            struct Blk { int b = 0, f = 0, n = 0, keep = 1; bool rd = false, ended = false, policy_failed = false; int32_t nx = 0; };"
+    pmtp_keep_old = r'''                keep[(size_t) b] = blk.keep;
+                if (!blk.rd) {
+                    bt_accepted += blk.keep - 1;
+                    bt_tokens += blk.n - 1;   // (proposals checked)
+                    sl.drafts_off += blk.n - 1;   // #5890: the slot's own counters, for its BDONE
+                    sl.drafts_acc += blk.keep - 1;
+                }
+                if (plk && !blk.rd) {'''
+    pmtp_keep_new = r'''                keep[(size_t) b] = blk.keep;
+                // Q4LP: the accepted picks must be valid for the slot's language policy before the commit keeps them.
+                // A rejection keeps only the row the window fed (nothing is emitted) and the slot ends below.
+                if (!blk.rd && vk.slot_q4lp_active(b) &&
+                    !vk.q4lp_commit_slot(b, outb + f, blk.keep, sl.produced, sl.max_new)) {
+                    blk.policy_failed = true;
+                    blk.keep = 1;
+                    keep[(size_t) b] = 1;
+                }
+                if (!blk.rd && !blk.policy_failed) {
+                    bt_accepted += blk.keep - 1;
+                    bt_tokens += blk.n - 1;   // (proposals checked)
+                    sl.drafts_off += blk.n - 1;   // #5890: the slot's own counters, for its BDONE
+                    sl.drafts_acc += blk.keep - 1;
+                }
+                if (plk && !blk.rd && !blk.policy_failed) {'''
+    pmtp_nan_old = r'''                    sl.active = false;
+                    sl.fly = 0;
+                    sl.cached = false;
+                    sl.draft_ready = false;
+                    sl.checks.clear();
+                    nan_flush = true;
+                }'''
+    pmtp_nan_new = r'''                    sl.active = false;
+                    sl.fly = 0;
+                    sl.cached = false;
+                    sl.draft_ready = false;
+                    sl.checks.clear();
+                    vk.clear_slot_q4lp(b);
+                    nan_flush = true;
+                }'''
+    pmtp_ends_old = r'''                    sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                    blk.ended = true;
+                };
+                if (blk.rd) {'''
+    pmtp_ends_new = r'''                    sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                    vk.clear_slot_q4lp(blk.b);
+                    blk.ended = true;
+                };
+                if (blk.policy_failed) {   // Q4LP: the window's picks broke the slot's language policy
+                    std::fprintf(stderr, "strata batch: q4lp slot %d ended at %lld/%lld (the policy kept the window out)\n",
+                                 blk.b, (long long) sl.produced, (long long) sl.max_new);
+                    ends("length");
+                    continue;
+                }
+                if (blk.rd) {'''
+    fin_nan_old = r'''                        sl.active = false;
+                        sl.cached = false;
+                        sl.checks.clear();
+                        nan_flush = true;
+                        continue;
+                    }
+                    const int32_t y = outb[t];
+                    std::printf("BT %d %d\n", gi * GS + t, (int) y);'''
+    fin_nan_new = r'''                        sl.active = false;
+                        sl.cached = false;
+                        sl.checks.clear();
+                        vk.clear_slot_q4lp(gi * GS + t);
+                        nan_flush = true;
+                        continue;
+                    }
+                    const int32_t y = outb[t];
+                    // Q4LP: the pick must be valid for the slot's language policy before it is emitted (and its state
+                    // advanced); a rejected pick ends the slot without emitting anything.
+                    if (vk.slot_q4lp_active(gi * GS + t) &&
+                        !vk.q4lp_commit_slot(gi * GS + t, outb + t, 1, sl.produced, sl.max_new)) {
+                        const double qms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                        std::fprintf(stderr, "strata batch: q4lp slot %d ended at %lld/%lld (the policy kept the pick out)\n",
+                                     gi * GS + t, (long long) sl.produced, (long long) sl.max_new);
+                        std::printf("BDONE %d %lld length %.1f\n", gi * GS + t, (long long) sl.produced, qms);
+                        sl.active = false;
+                        sl.cached = false;
+                        sl.checks.clear();
+                        vk.clear_slot_q4lp(gi * GS + t);
+                        continue;
+                    }
+                    std::printf("BT %d %d\n", gi * GS + t, (int) y);'''
+    fin_fin_old = r'''                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        prepare_finished_pad(gi * GS + t);'''
+    fin_fin_new = r'''                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        vk.clear_slot_q4lp(gi * GS + t);
+                        prepare_finished_pad(gi * GS + t);'''
+    adm_old = r'''                    if (ckpt_pool.on())
+                        for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
+                    sl = BSlot{};'''
+    adm_new = r'''                    if (ckpt_pool.on())
+                        for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
+                    ver.clear_slot_q4lp(admit_slot);   // the previous request's language policy, if it had one
+                    sl = BSlot{};'''
+    adm_seed_old = r'''                    sl.produced = 1;
+                    sl.max_new = admit_max_new;
+                    sl.hold = strata::core::slot_hold_from(req_hold_n, req_hold_id, hold_on);'''
+    adm_seed_new = r'''                    sl.produced = 1;
+                    sl.max_new = admit_max_new;
+                    // Q4LP: the admission's own window made the reply's first token under the solo WindowScope; the
+                    // slot's windows go on from the state that commit left.
+                    if (q4lp_active_policy != nullptr)
+                        ver.set_slot_q4lp(admit_slot, q4lp_active_policy, q4lp_state, sl.produced, sl.max_new,
+                                          q4lp_partial_pieces, q4lp_extra_allow, req_lang_mthr, req_lang_margin);
+                    sl.hold = strata::core::slot_hold_from(req_hold_n, req_hold_id, hold_on);'''
+    # Each group applies only where its own code exists (a minimal legacy tree may carry no serve loop, no admission
+    # and no --batch windows at all); where it does exist, every anchor of the group is required, so a renamed anchor
+    # on a real tree fails loudly instead of silently dropping the slot support.
+    if "if (!req_lang_profile.empty()) {" in src:
+        src = _sub1(src, [(budget_old, budget_new)], "engine/src/program/generate.cpp")
+    if 'std::printf("READY ' in src:
+        src = _sub1(src, [(ready_old, ready_new)], "engine/src/program/generate.cpp")
+    if "sl.max_new = admit_max_new;" in src:
+        src = _sub1(src, [(adm_old, adm_new), (adm_seed_old, adm_seed_new)], "engine/src/program/generate.cpp")
+    if barrier_old in src:
+        src = _sub1(src, [(barrier_old, barrier_new), (step_tail_old, step_tail_new), (step_fin_old, step_fin_new)],
+                    "engine/src/program/generate.cpp")
+    if blk_old in src:
+        src = _sub1(src, [(blk_old, blk_new), (pmtp_keep_old, pmtp_keep_new), (pmtp_nan_old, pmtp_nan_new),
+                          (pmtp_ends_old, pmtp_ends_new)], "engine/src/program/generate.cpp")
+    if r'std::printf("BT %d %d\n", gi * GS + t, (int) y);' in src:
+        src = _sub1(src, [(fin_nan_old, fin_nan_new), (fin_fin_old, fin_fin_new)], "engine/src/program/generate.cpp")
+    # The policy's closing-distance budget is the request's own max_new (the two preview windows and the two barriers;
+    # the ver.run() one is emitted by _patch_generate_ver_run, which runs before this).
+    for old, new in (("produced_n, max_new, req_lang_mthr", "produced_n, q4lp_max_new, req_lang_mthr"),
+                     ("produced_n, max_new, q4lp_partial_pieces", "produced_n, q4lp_max_new, q4lp_partial_pieces")):
+        if src.count(old) != 2:
+            raise ValueError(f"generate.cpp: expected 2 q4lp budget sites for {old!r}, found {src.count(old)}")
+        src = src.replace(old, new, 2)
+    return src
+
+
+def _patch_server_slot_policy(src: str) -> str:
+    """A --batch engine whose READY says q4lp carries a request's language policy per slot (server.py)."""
+    # The capability plumbing is skipped when a minimal test tree omits those lines; the admission gate itself must
+    # apply (an upstream rename of it is a loud failure, not a silent one).
+    for opt_old, opt_new in (
+        ('        self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)\n',
+         '        self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)\n'
+         '        self.q4lp_batch = False          # a --batch slot carries its request\'s language policy (READY ... q4lp)\n'),
+        ('                self.can_hold_batch = "holdb" in f[2:]\n',
+         '                self.can_hold_batch = "holdb" in f[2:]\n'
+         '                self.q4lp_batch = "q4lp" in f[2:]\n'),
+    ):
+        if src.count(opt_old) == 1:
+            src = src.replace(opt_old, opt_new, 1)
+    return _sub1(src, [
+        ('            _eng_ok = isinstance(self.engine, StrataEngine) and not getattr(self.engine, "batch", 0) and not getattr(self.engine, "split_engine", False)\n',
+         '            _eng_ok = isinstance(self.engine, StrataEngine) and not getattr(self.engine, "split_engine", False) and \\\n'
+         '                (not getattr(self.engine, "batch", 0) or getattr(self.engine, "q4lp_batch", False))\n'),
+    ], "terminal/serve/server.py")
+
+
 def patch_strata_01751(strata_root: Path, *, server_only_text: str | None = None) -> dict[str, str]:
     """Generate COMPLETE compilable Strata 0.1.75.1 - 0.1.77 (v0.2.29) 5-file zero-copy GPU enforcement patch.
 
@@ -842,7 +1316,7 @@ void q4lp_read_and_reset_gpu_telemetry(uint64_t* forbid_top1_blocked, uint64_t* 
 
     if server_only_text is not None:
         _, spairs = specs["terminal/serve/server.py"]
-        patched_srv = _sub1(server_only_text, spairs, "terminal/serve/server.py")
+        patched_srv = _patch_server_slot_policy(_sub1(server_only_text, spairs, "terminal/serve/server.py"))
         ast.parse(patched_srv, filename="terminal/serve/server.py")
         return {"terminal/serve/server.py": patched_srv}
 
@@ -855,5 +1329,12 @@ void q4lp_read_and_reset_gpu_telemetry(uint64_t* forbid_top1_blocked, uint64_t* 
     if scu.count(ns_end) != 1:
         raise ValueError("sampler.cu: could not locate unique namespace strata::kernels closing brace")
     out["engine/src/kernels/cuda/sampler.cu"] = scu.replace(ns_end, sampler_cu_append + "\n" + ns_end, 1)
+    # Q4LP per-slot (--batch) language policy: the Verifier's slot state (verify.hpp), the batch sampler
+    # (verify.cpp), the window verdicts and admission (generate.cpp) and the engine capability the server reads.
+    out["engine/include/strata/core/verify.hpp"] = _patch_verify_hpp(
+        (strata_root / "engine/include/strata/core/verify.hpp").read_text(encoding="utf-8"))
+    out["engine/src/core/verify.cpp"] = _patch_verify_slot_policy(out["engine/src/core/verify.cpp"])
+    out["engine/src/program/generate.cpp"] = _patch_generate_slot_policy(out["engine/src/program/generate.cpp"])
+    out["terminal/serve/server.py"] = _patch_server_slot_policy(out["terminal/serve/server.py"])
     ast.parse(out["terminal/serve/server.py"], filename="terminal/serve/server.py")
     return out

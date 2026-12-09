@@ -17392,7 +17392,7 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        std::printf("READY %lld stop hold holdb q4lp\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold); "q4lp": a --batch slot carries its request's language policy (per-slot DFA)
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -18502,6 +18502,18 @@ int main(int argc, char** argv) {
                 return v != nullptr ? v[0] != '0' : g_nv8211_main;
 #endif
             }();
+            // Q4LP: each slot's picks must be valid for its language policy before the window's rows are kept.  A
+            // rejection keeps only the row the window fed, emits nothing, and the slot ends below.
+            std::vector<char> q4lp_fail(bs.size(), 0);
+            for (int a = 0; a < A; ++a) {
+                const int b = active[a];
+                if (!ver.slot_q4lp_active(b)) continue;
+                if (!ver.q4lp_commit_slot(b, outb + first[a], keep[(size_t) b], bs[(size_t) b].produced,
+                                          bs[(size_t) b].max_new)) {
+                    q4lp_fail[(size_t) b] = 1;
+                    keep[(size_t) b] = 1;
+                }
+            }
             const bool async_commit_active = batch_mtp && batch_async_commit;
             if (!(async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
                                       : (batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
@@ -18564,7 +18576,19 @@ int main(int argc, char** argv) {
                     sl.active = false;
                     sl.cached = false;
                     sl.checks.clear();
+                    ver.clear_slot_q4lp(b);
                     nan_flush = true;
+                    continue;
+                }
+                if (q4lp_fail[(size_t) b]) {
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                    std::fprintf(stderr, "strata batch: q4lp slot %d ended at %lld/%lld (the policy kept the window out)\n",
+                                 b, (long long) sl.produced, (long long) sl.max_new);
+                    std::printf("BDONE %d %lld length %.1f\n", b, (long long) sl.produced, ms);
+                    sl.active = false;
+                    sl.cached = false;
+                    sl.checks.clear();
+                    ver.clear_slot_q4lp(b);
                     continue;
                 }
                 for (int j = 0; j < keep[b]; ++j) {
@@ -18582,6 +18606,7 @@ int main(int argc, char** argv) {
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        ver.clear_slot_q4lp(b);
                         prepare_finished_pad(b);
                         break;
                     }
@@ -19066,7 +19091,7 @@ int main(int argc, char** argv) {
             // each slot of the group owns a contiguous block of the window's rows: its token, then its own proposals
             // (rd: prompt rows of a slot reading its turn; ended: the slot's request ended with this window; nx: the
             // token after a read block's last row)
-            struct Blk { int b = 0, f = 0, n = 0, keep = 1; bool rd = false, ended = false; int32_t nx = 0; };
+            struct Blk { int b = 0, f = 0, n = 0, keep = 1; bool rd = false, ended = false, policy_failed = false; int32_t nx = 0; };
             std::vector<Blk> blks;
             std::vector<int> keep(bs.size(), 1);
             for (int t = 0; t < G.S;) {
@@ -19087,13 +19112,21 @@ int main(int argc, char** argv) {
                        !is_eos(outb[f + blk.keep - 1]))
                     ++blk.keep;
                 keep[(size_t) b] = blk.keep;
-                if (!blk.rd) {
+                // Q4LP: the accepted picks must be valid for the slot's language policy before the commit keeps them.
+                // A rejection keeps only the row the window fed (nothing is emitted) and the slot ends below.
+                if (!blk.rd && vk.slot_q4lp_active(b) &&
+                    !vk.q4lp_commit_slot(b, outb + f, blk.keep, sl.produced, sl.max_new)) {
+                    blk.policy_failed = true;
+                    blk.keep = 1;
+                    keep[(size_t) b] = 1;
+                }
+                if (!blk.rd && !blk.policy_failed) {
                     bt_accepted += blk.keep - 1;
                     bt_tokens += blk.n - 1;   // (proposals checked)
                     sl.drafts_off += blk.n - 1;   // #5890: the slot's own counters, for its BDONE
                     sl.drafts_acc += blk.keep - 1;
                 }
-                if (plk && !blk.rd) {
+                if (plk && !blk.rd && !blk.policy_failed) {
                     // The policy's sample: the window's size and what it kept, in the slot's time since its last verdict
                     // (what a window of that size costs the conversation, the other group's turn included).  Not timed:
                     // the first round after an admission, a round in which a graph was captured (a batch layout's first
@@ -19150,6 +19183,7 @@ int main(int argc, char** argv) {
                     sl.cached = false;
                     sl.draft_ready = false;
                     sl.checks.clear();
+                    vk.clear_slot_q4lp(b);
                     nan_flush = true;
                 }
             for (Blk& blk : blks) {
@@ -19165,8 +19199,15 @@ int main(int argc, char** argv) {
                     // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
                     // (pmtp_settle, before anything reads the slot's sessions)
                     sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                    vk.clear_slot_q4lp(blk.b);
                     blk.ended = true;
                 };
+                if (blk.policy_failed) {   // Q4LP: the window's picks broke the slot's language policy
+                    std::fprintf(stderr, "strata batch: q4lp slot %d ended at %lld/%lld (the policy kept the window out)\n",
+                                 blk.b, (long long) sl.produced, (long long) sl.max_new);
+                    ends("length");
+                    continue;
+                }
                 if (blk.rd) {
                     // STRATA_SLOT_READ: prompt rows.  They are the slot's now; its next window feeds the next prompt
                     // token or, the turn read, the token its last row picked - the reply's first.
@@ -19375,10 +19416,25 @@ int main(int argc, char** argv) {
                         sl.active = false;
                         sl.cached = false;
                         sl.checks.clear();
+                        vk.clear_slot_q4lp(gi * GS + t);
                         nan_flush = true;
                         continue;
                     }
                     const int32_t y = outb[t];
+                    // Q4LP: the pick must be valid for the slot's language policy before it is emitted (and its state
+                    // advanced); a rejected pick ends the slot without emitting anything.
+                    if (vk.slot_q4lp_active(gi * GS + t) &&
+                        !vk.q4lp_commit_slot(gi * GS + t, outb + t, 1, sl.produced, sl.max_new)) {
+                        const double qms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                        std::fprintf(stderr, "strata batch: q4lp slot %d ended at %lld/%lld (the policy kept the pick out)\n",
+                                     gi * GS + t, (long long) sl.produced, (long long) sl.max_new);
+                        std::printf("BDONE %d %lld length %.1f\n", gi * GS + t, (long long) sl.produced, qms);
+                        sl.active = false;
+                        sl.cached = false;
+                        sl.checks.clear();
+                        vk.clear_slot_q4lp(gi * GS + t);
+                        continue;
+                    }
                     std::printf("BT %d %d\n", gi * GS + t, (int) y);
                     ++sl.produced;
                     ++bt_rows;
@@ -19397,6 +19453,7 @@ int main(int argc, char** argv) {
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        vk.clear_slot_q4lp(gi * GS + t);
                         prepare_finished_pad(gi * GS + t);
                     } else {
                         sl.x = y;
@@ -20396,11 +20453,16 @@ int main(int argc, char** argv) {
             uint16_t q4lp_state = 0;
             int64_t q4lp_partial_pieces = 0;
             std::vector<uint32_t> q4lp_extra_allow;
+            // A --batch admission generates the reply's FIRST token on the solo path (max_new 1) and the rest in its
+            // slot: the policy's closing-distance budget is the request's own max_new, not this window's.
+            const int64_t q4lp_max_new = admit_slot >= 0 ? std::max<long long>(max_new, admit_max_new) : max_new;
             qwen4::strata_bridge::RequestTelemetry q4lp_tel;
             if (!req_lang_profile.empty()) {
-                if (geni || req_prefill_only || req_bias_present || req_logprobs >= 0 || o.batch ||
+                // A --batch engine carries the policy per slot (set_slot_q4lp below): the reply's first token in the
+                // admission's solo window, the rest in the slot's own windows.  The solo path here is unchanged.
+                if (geni || req_prefill_only || req_bias_present || req_logprobs >= 0 ||
                     (use_mtp && mtp.coupled())) {
-                    std::printf("ERR lang_profile requires text path without batch/logprobs/logit_bias/coupled-mtp\n");
+                    std::printf("ERR lang_profile requires text path without images/logprobs/logit_bias/coupled-mtp\n");
                     continue;
                 }
                 std::string q4lp_err;
@@ -23727,7 +23789,7 @@ int main(int argc, char** argv) {
                         if (v.done(err)) {
                             {
                                 if (q4lp_active_policy) {
-                                    auto q4lp_w = qwen4::strata_bridge::preview_window(*q4lp_active_policy, q4lp_state, A.tok, A.T, false, produced_n, max_new, req_lang_mthr, q4lp_extra_allow.empty() ? nullptr : &q4lp_extra_allow, req_lang_margin, &q4lp_tel);
+                                    auto q4lp_w = qwen4::strata_bridge::preview_window(*q4lp_active_policy, q4lp_state, A.tok, A.T, false, produced_n, q4lp_max_new, req_lang_mthr, q4lp_extra_allow.empty() ? nullptr : &q4lp_extra_allow, req_lang_margin, &q4lp_tel);
                                     qwen4::strata_bridge::WindowScope q4lp_scope(&q4lp_w);
                                     if (!v.pl_finish(outp.data(), err)) return die(err);
                                 } else {
@@ -23987,7 +24049,7 @@ int main(int argc, char** argv) {
                     }
                     if (q4lp_active_policy) {
                         const int q_cnt = (int) std::min<int64_t>(a + 1, max_new - produced_n);
-                        if (q_cnt > 0 && qwen4::strata_bridge::commit_barrier(*q4lp_active_policy, q4lp_state, outp.data(), q_cnt, produced_n, max_new, q4lp_partial_pieces, q4lp_extra_allow.empty() ? nullptr : &q4lp_extra_allow) != qwen4::policy::STATUS_OK)
+                        if (q_cnt > 0 && qwen4::strata_bridge::commit_barrier(*q4lp_active_policy, q4lp_state, outp.data(), q_cnt, produced_n, q4lp_max_new, q4lp_partial_pieces, q4lp_extra_allow.empty() ? nullptr : &q4lp_extra_allow) != qwen4::policy::STATUS_OK)
                             return die("q4lp: commit barrier rejected token before KV commit");
                     }
                     if (!V1(A).pl_commit_async(a + 1, err)) return die(err);
@@ -24618,7 +24680,7 @@ int main(int argc, char** argv) {
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 auto q4lp_run_ver = [&]() -> bool {
                     if (!q4lp_active_policy) return ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
-                    auto q4lp_w = qwen4::strata_bridge::preview_window(*q4lp_active_policy, q4lp_state, window.data(), T, merged, produced_n, max_new, req_lang_mthr, q4lp_extra_allow.empty() ? nullptr : &q4lp_extra_allow, req_lang_margin, &q4lp_tel);
+                    auto q4lp_w = qwen4::strata_bridge::preview_window(*q4lp_active_policy, q4lp_state, window.data(), T, merged, produced_n, q4lp_max_new, req_lang_mthr, q4lp_extra_allow.empty() ? nullptr : &q4lp_extra_allow, req_lang_margin, &q4lp_tel);
                     qwen4::strata_bridge::WindowScope q4lp_scope(&q4lp_w);
                     return ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 };
@@ -24725,7 +24787,7 @@ int main(int argc, char** argv) {
                 if (q4lp_active_policy) {
                     const int q_first = merged ? a : 0;
                     const int q_cnt = (int) std::min<int64_t>(a - q_first + 1, max_new - produced_n);
-                    if (q_cnt > 0 && qwen4::strata_bridge::commit_barrier(*q4lp_active_policy, q4lp_state, outv.data() + q_first, q_cnt, produced_n, max_new, q4lp_partial_pieces, q4lp_extra_allow.empty() ? nullptr : &q4lp_extra_allow) != qwen4::policy::STATUS_OK) {
+                    if (q_cnt > 0 && qwen4::strata_bridge::commit_barrier(*q4lp_active_policy, q4lp_state, outv.data() + q_first, q_cnt, produced_n, q4lp_max_new, q4lp_partial_pieces, q4lp_extra_allow.empty() ? nullptr : &q4lp_extra_allow) != qwen4::policy::STATUS_OK) {
                         if (adapt_thr.joinable()) adapt_thr.join();
                         std::printf("ERR q4lp: commit barrier rejected token before ver.commit\n");
                         return 1;
@@ -25294,6 +25356,7 @@ int main(int argc, char** argv) {
                     BSlot& sl = bs[(size_t) admit_slot];
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
+                    ver.clear_slot_q4lp(admit_slot);   // the previous request's language policy, if it had one
                     sl = BSlot{};
                     sl.pad_bias_free = req_bias.empty();
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
@@ -25303,6 +25366,11 @@ int main(int argc, char** argv) {
                     sl.p = p;
                     sl.produced = 1;
                     sl.max_new = admit_max_new;
+                    // Q4LP: the admission's own window made the reply's first token under the solo WindowScope; the
+                    // slot's windows go on from the state that commit left.
+                    if (q4lp_active_policy != nullptr)
+                        ver.set_slot_q4lp(admit_slot, q4lp_active_policy, q4lp_state, sl.produced, sl.max_new,
+                                          q4lp_partial_pieces, q4lp_extra_allow, req_lang_mthr, req_lang_margin);
                     sl.hold = strata::core::slot_hold_from(req_hold_n, req_hold_id, hold_on);   // the thinking budget goes on in the slot's windows (hold_on: the first token was not ID)
                     sl.t0 = Clock::now();
                     sl.ids = live;

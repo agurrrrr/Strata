@@ -46,6 +46,8 @@
 #include <string>
 #include <vector>
 
+namespace qwen4::policy { struct CompiledPolicy; }   // Q4LP: the compiled language-policy table (qwen4_strata_bridge.hpp)
+
 namespace strata::core {
 
 class PeerExperts;
@@ -389,6 +391,18 @@ public:
         if (slot >= 0 && slot < (int) slot_tail_.size()) slot_tail_[(size_t) slot].assign(tail, tail + (n > 0 ? n : 0));
         if (next_) next_->set_slot_history(slot, tail, n);
     }
+    // ---- Q4LP: a slot's language policy in the --batch windows.  A request admitted to a slot starts its reply in a
+    // window of that slot, so the policy masks each of the slot's rows and its DFA state advances with the tokens the
+    // window emits (the picks), exactly as the solo path's WindowScope / commit_barrier do for one stream.  State and
+    // masking live on the stage that samples (the last one), where sample_rows draws the rows.  A slot without a
+    // policy is left untouched: this is a no-op when the operator's policy is off.
+    bool set_slot_q4lp(int slot, const qwen4::policy::CompiledPolicy* policy, uint16_t state, int64_t produced,
+                       int64_t max_new, int64_t partial, const std::vector<uint32_t>& allow, float mthr, float margin);
+    void clear_slot_q4lp(int slot);
+    bool slot_q4lp_active(int slot) const;
+    /// Advances `slot`'s policy by the window's accepted picks (`count` tokens from row `toks`).  False: the policy
+    /// rejected them, and the caller ends the slot without emitting anything.
+    bool q4lp_commit_slot(int slot, const int32_t* toks, int count, int64_t produced, int64_t max_new);
     const int32_t* batch_out() const { return b_out_; }
     bool last_stage() const { return g_ != nullptr && le_ == g_->n_layers; }
     /// commit() returns without waiting for its graph (a single-GPU session sets it): the next window follows it on
@@ -585,6 +599,17 @@ private:
     std::vector<strata::kernels::SamplerParams> slot_sp_;
     std::vector<float*> slot_bias_dev_;                  ///< per slot: its logit bias on the device (null = none)
     std::vector<std::vector<int32_t>> slot_tail_;        ///< per slot: its reply tail for the penalty window (set_slot_history)
+    // Q4LP: the slot's language policy in the batch windows (set_slot_q4lp; empty when none has one)
+    struct Q4lpSlotState {
+        const qwen4::policy::CompiledPolicy* policy = nullptr;
+        uint16_t state = 0;
+        int64_t produced = 0, max_new = 0, partial = 0;
+        std::vector<uint32_t> allow;
+        float mthr = 0.0f, margin = 0.5f;
+        bool failed = false;
+        uint64_t rows = 0;
+    };
+    std::vector<Q4lpSlotState> q4lp_slots_;
     int32_t* slot_hist_d_ = nullptr;                     ///< the penalty-history rows of the current batch window (device)
     size_t slot_hist_cap_ = 0;
     bool sample_rows(int S, std::string& err);
