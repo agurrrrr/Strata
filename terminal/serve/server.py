@@ -368,6 +368,25 @@ from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+from qwen4_lang_policy import resolve_language_plan, VisibleStreamGuard, append_routing_telemetry  # noqa: E402
+
+def _q4lp_operator_enabled() -> bool:
+    p = os.environ.get("STRATA_LANG_POLICY_STATE")
+    if not p:
+        return False
+    try:
+        return Path(p).read_text(encoding="ascii").strip() in ("auto", "on")
+    except (OSError, UnicodeError):
+        return False
+
+def _q4lp_admit_and_guard(req, messages, *, operator_enabled, engine_certified, registered_tools=frozenset(), tools_present=False):
+    plan = resolve_language_plan(
+        req, messages, operator_enabled=operator_enabled, engine_certified=engine_certified,
+        tools_present=tools_present, default_profile=os.environ.get("STRATA_DEFAULT_PROFILE"),
+    )
+    _glits = tuple(dict.fromkeys(list(plan.preserve_literals) + [ch for lit in plan.preserve_literals for ch in lit if ord(ch) > 127]))
+    guard = VisibleStreamGuard(plan.profile, allowed_literals=_glits, literal_max_occurrences=(32,) * len(_glits), registered_tools=registered_tools, allow_thinking=plan.allow_thinking) if plan.profile else None
+    return plan, guard
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
@@ -1690,6 +1709,17 @@ class StrataEngine:
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
                 keys += " allowed=" + ",".join(str(i) for i in ids)
+        if sampling.get("_strata_lang_profile") and not sampling.get("strata_img_keys") and not sampling.get("strata_hy4_images"):
+            keys += f" lang_profile={sampling['_strata_lang_profile']}"
+            mthr = sampling.get("_strata_lang_mthr")
+            if isinstance(mthr, (int, float)) and mthr > 0:
+                keys += f" lang_mthr={mthr:.2f}"
+            margin = sampling.get("_strata_lang_margin")
+            if isinstance(margin, (int, float)) and margin >= 0:
+                keys += f" lang_margin={margin:.2f}"
+            allow = sampling.get("_strata_lang_allow")
+            if isinstance(allow, str) and allow:
+                keys += f" lang_allow={allow}"
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -6046,6 +6076,64 @@ class Service:
         prompt; with thinking, Service.run writes it once the thinking is over."""
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
+        if isinstance(req, dict):
+            _t_names = []
+            for _t in (tools or []):
+                if isinstance(_t, dict):
+                    if isinstance(_t.get("name"), str): _t_names.append(_t["name"])
+                    elif isinstance(_t.get("function"), dict) and isinstance(_t["function"].get("name"), str): _t_names.append(_t["function"]["name"])
+            _reg_tools = frozenset(_t_names)
+            _eng_ok = isinstance(self.engine, StrataEngine) and not getattr(self.engine, "batch", 0) and not getattr(self.engine, "split_engine", False)
+            _qplan, _qguard = _q4lp_admit_and_guard(req, messages, operator_enabled=_q4lp_operator_enabled(), engine_certified=_eng_ok, registered_tools=_reg_tools, tools_present=bool(tools))
+            append_routing_telemetry(_qplan, tools_present=bool(tools), n_tools=len(tools or []), n_messages=len(messages))
+            req["_strata_lang_header"] = _qplan.header_value
+            if _qplan.profile:
+                req["_strata_lang_profile"] = _qplan.profile
+                req["_strata_lang_mthr"] = float(os.environ.get("STRATA_Q4LP_MTHR", "2.0") if (_qplan.profile == "ko" and _qplan.use_mthr) else "0.0")
+                req["_strata_lang_margin"] = float(os.environ.get("STRATA_Q4LP_MARGIN", "0.5"))
+                req["_strata_lang_guard"] = _qguard
+                _allow_ids = set()
+                _tok_obj = getattr(self, "tok", None)
+                if _tok_obj is not None and hasattr(_tok_obj, "encode"):
+                    _ctrl_toks = []
+                    if _qplan.allow_thinking or thinking_enabled(kwargs):
+                        _ctrl_toks.extend(("<think>", "</think>"))
+                    if tools:
+                        _ctrl_toks.extend(("<tool_call>", "</tool_call>"))
+                    for _ct in _ctrl_toks:
+                        try:
+                            _cids = _tok_obj.encode(_ct, parse_special=True)
+                            if len(_cids) == 1: _allow_ids.add(int(_cids[0]))
+                        except Exception:
+                            pass
+                    for _lit in _qplan.preserve_literals:
+                        if len(_allow_ids) >= 60: break
+                        try:
+                            _lids = _tok_obj.encode(_lit, parse_special=False)
+                            if len(_lids) == 1:
+                                _allow_ids.add(int(_lids[0]))
+                            else:
+                                for _tid in _lids:
+                                    if len(_allow_ids) >= 60: break
+                                    try:
+                                        _piece = _tok_obj.decode([_tid])
+                                        if "\ufffd" not in _piece and any(ord(c) > 127 for c in _piece):
+                                            _allow_ids.add(int(_tid))
+                                    except Exception:
+                                        pass
+                            for _ch in _lit:
+                                if ord(_ch) > 127 and len(_allow_ids) < 60:
+                                    _cids = _tok_obj.encode(_ch, parse_special=False)
+                                    if len(_cids) == 1: _allow_ids.add(int(_cids[0]))
+                        except Exception:
+                            pass
+                if _allow_ids:
+                    req["_strata_lang_allow"] = ",".join(str(i) for i in sorted(_allow_ids))
+                if _qplan.directive and (_qplan.mode == "sealed" or os.environ.get("STRATA_Q4LP_INJECT_DIRECTIVE") == "1"):
+                    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system" and isinstance(messages[0].get("content"), str):
+                        messages = [{**messages[0], "content": _qplan.directive + "\n" + messages[0]["content"]}, *messages[1:]]
+                    else:
+                        messages = [{"role": "system", "content": _qplan.directive}, *messages]
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
         for message in messages:
             for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
@@ -6434,7 +6522,14 @@ class Service:
                 gate.acquire(getattr(cancel, "_strata_key", None), cancel=cancel,
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
-            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+            _qguard = sampling.get("_strata_lang_guard") if isinstance(sampling, dict) else None
+            for _qk, _qp in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred):
+                if _qguard is not None:
+                    if _qk == "event" and getattr(_qp, "kind", None) == "content" and getattr(_qp, "text", None):
+                        _qguard.feed(_qp.text)
+                    elif _qk == "done":
+                        _qguard.finish()
+                yield _qk, _qp
         finally:
             if counted:
                 gate.release(getattr(cancel, "_strata_key", None))
@@ -7812,6 +7907,10 @@ def make_handler(svc: Service):
             return False
 
         def end_headers(self):
+            lp_hdr = getattr(self, "_strata_lang_policy_header", None)
+            if lp_hdr is not None:
+                self.send_header("X-Strata-Lang-Policy", lp_hdr)
+                self._strata_lang_policy_header = None
             # HTTP/1.0 without keep-alive: the server closes the connection after every response.  Say so, or a
             # client that pools connections (.NET's SocketsHttpHandler) can put its next request on this socket
             # before the close reaches it, and that request fails with "response ended prematurely" without the
@@ -8927,6 +9026,7 @@ def make_handler(svc: Service):
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+            self._strata_lang_policy_header = req.get("_strata_lang_header")
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
@@ -9193,6 +9293,7 @@ def make_handler(svc: Service):
                     from None
             if svc.codex_compaction_cache:
                 responses_api.prompt_made(req, shown)
+            self._strata_lang_policy_header = req.get("_strata_lang_header")
             _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
             # #4621 / #1917: what the client's own tool_search returned in THIS request's input is declared in the
             # conversation where the search answered; after the prompt is made (so its start, and the conversation
@@ -9253,6 +9354,7 @@ def make_handler(svc: Service):
                     ids, thinking, max_new = svc.prepare(messages, tools, kw_no_think, req_max, force=force, req=req, cancel=cancel)
                 except ContextOverflow as e:
                     raise ValueError(e.anthropic_text()) from None
+            self._strata_lang_policy_header = req.get("_strata_lang_header")
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
                                       deferred=deferred)

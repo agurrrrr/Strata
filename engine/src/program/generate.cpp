@@ -1,3 +1,4 @@
+#include "qwen4_strata_bridge.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
@@ -20212,6 +20213,10 @@ int main(int argc, char** argv) {
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
             std::string req_bias_text;
             bool req_bias_present = false;
+            std::string req_lang_profile;
+            std::string req_lang_allow;
+            float req_lang_mthr = 0.0f;
+            float req_lang_margin = 0.5f;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
 #ifdef STRATA_WITH_LOOP
             // Looped adapter per-request overrides (absent = engine start-up defaults):
@@ -20275,6 +20280,10 @@ int main(int argc, char** argv) {
                     const std::string key = tok.substr(0, eq);
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
+                    else if (key == "lang_profile") req_lang_profile = tok.substr(eq + 1);
+                    else if (key == "lang_allow") req_lang_allow = tok.substr(eq + 1);
+                    else if (key == "lang_mthr") req_lang_mthr = fv;
+                    else if (key == "lang_margin") req_lang_margin = fv;
                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
 #ifdef STRATA_WITH_LOOP
@@ -20383,6 +20392,26 @@ int main(int argc, char** argv) {
                 s.counter = 0;
                 return s;
             };
+            const qwen4::policy::CompiledPolicy* q4lp_active_policy = nullptr;
+            uint16_t q4lp_state = 0;
+            int64_t q4lp_partial_pieces = 0;
+            std::vector<uint32_t> q4lp_extra_allow;
+            qwen4::strata_bridge::RequestTelemetry q4lp_tel;
+            if (!req_lang_profile.empty()) {
+                if (geni || req_prefill_only || req_bias_present || req_logprobs >= 0 || o.batch ||
+                    (use_mtp && mtp.coupled())) {
+                    std::printf("ERR lang_profile requires text path without batch/logprobs/logit_bias/coupled-mtp\n");
+                    continue;
+                }
+                std::string q4lp_err;
+                q4lp_active_policy = qwen4::strata_bridge::load_profile_cached(req_lang_profile, (uint32_t) n_vocab, q4lp_err);
+                if (!q4lp_active_policy) {
+                    std::printf("ERR lang_profile: %s\n", q4lp_err.c_str());
+                    continue;
+                }
+                if (!req_lang_allow.empty())
+                    qwen4::strata_bridge::parse_lang_allow(req_lang_allow, (uint32_t) n_vocab, q4lp_extra_allow);
+            }
             std::string emb_path;
             if (geni && endp != nullptr) {
                 while (*endp == ' ') ++endp;
@@ -23696,7 +23725,15 @@ int main(int argc, char** argv) {
                         strata::core::Verifier& v = V1(A);
                         if (v.service(&drive_pool_split, SDf(A), err) < 0) return die(err);
                         if (v.done(err)) {
-                            if (!v.pl_finish(outp.data(), err)) return die(err);
+                            {
+                                if (q4lp_active_policy) {
+                                    auto q4lp_w = qwen4::strata_bridge::preview_window(*q4lp_active_policy, q4lp_state, A.tok, A.T, false, produced_n, max_new, req_lang_mthr, q4lp_extra_allow.empty() ? nullptr : &q4lp_extra_allow, req_lang_margin, &q4lp_tel);
+                                    qwen4::strata_bridge::WindowScope q4lp_scope(&q4lp_w);
+                                    if (!v.pl_finish(outp.data(), err)) return die(err);
+                                } else {
+                                    if (!v.pl_finish(outp.data(), err)) return die(err);
+                                }
+                            }
                             if (fol != nullptr) {   // STRATA_FOLLOW / STRATA_FOLLOW_DIR: the forced continuation stands in for the head's picks
                                 bool valid = true;
                                 for (int i = 0; i < A.T; ++i) {
@@ -23947,6 +23984,11 @@ int main(int argc, char** argv) {
                             ending = true;
                             continue;
                         }
+                    }
+                    if (q4lp_active_policy) {
+                        const int q_cnt = (int) std::min<int64_t>(a + 1, max_new - produced_n);
+                        if (q_cnt > 0 && qwen4::strata_bridge::commit_barrier(*q4lp_active_policy, q4lp_state, outp.data(), q_cnt, produced_n, max_new, q4lp_partial_pieces, q4lp_extra_allow.empty() ? nullptr : &q4lp_extra_allow) != qwen4::policy::STATUS_OK)
+                            return die("q4lp: commit barrier rejected token before KV commit");
                     }
                     if (!V1(A).pl_commit_async(a + 1, err)) return die(err);
                     for (int i = 0; i <= a; ++i) consumed.push_back(A.tok[i]);
@@ -24574,7 +24616,13 @@ int main(int argc, char** argv) {
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
-                bool run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                auto q4lp_run_ver = [&]() -> bool {
+                    if (!q4lp_active_policy) return ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                    auto q4lp_w = qwen4::strata_bridge::preview_window(*q4lp_active_policy, q4lp_state, window.data(), T, merged, produced_n, max_new, req_lang_mthr, q4lp_extra_allow.empty() ? nullptr : &q4lp_extra_allow, req_lang_margin, &q4lp_tel);
+                    qwen4::strata_bridge::WindowScope q4lp_scope(&q4lp_w);
+                    return ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                };
+                bool run_ok = q4lp_run_ver();
                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
                        err.find("out of memory") != std::string::npos) {
                     --T;
@@ -24596,7 +24644,7 @@ int main(int argc, char** argv) {
                         cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                    cudaMemcpyHostToDevice);
                     }
-                    run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                    run_ok = q4lp_run_ver();
                 }
                 if (!run_ok || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
@@ -24673,6 +24721,15 @@ int main(int argc, char** argv) {
                 if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                }
+                if (q4lp_active_policy) {
+                    const int q_first = merged ? a : 0;
+                    const int q_cnt = (int) std::min<int64_t>(a - q_first + 1, max_new - produced_n);
+                    if (q_cnt > 0 && qwen4::strata_bridge::commit_barrier(*q4lp_active_policy, q4lp_state, outv.data() + q_first, q_cnt, produced_n, max_new, q4lp_partial_pieces, q4lp_extra_allow.empty() ? nullptr : &q4lp_extra_allow) != qwen4::policy::STATUS_OK) {
+                        if (adapt_thr.joinable()) adapt_thr.join();
+                        std::printf("ERR q4lp: commit barrier rejected token before ver.commit\n");
+                        return 1;
+                    }
                 }
                 if (!ver.commit(a + 1, err)) {
                     exit_if_gpu_fatal(err);
@@ -25196,6 +25253,15 @@ int main(int argc, char** argv) {
             if (fol != nullptr && fol_rows > 0)
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
+            if (q4lp_active_policy) {
+                uint64_t q_forbid_top1 = 0, q_mthr_hits = 0;
+                strata::kernels::q4lp_read_and_reset_gpu_telemetry(&q_forbid_top1, &q_mthr_hits);
+                std::fprintf(stderr, "strata serve: q4lp profile=%s rows=%llu fast_greedy=%llu gpu_masked=%llu forbid_top1_blocked=%llu mthr_triggered=%llu extra_allow=%zu mthr=%.2f margin=%.2f\n",
+                             req_lang_profile.c_str(), (unsigned long long) q4lp_tel.rows,
+                             (unsigned long long) q4lp_tel.fast_greedy_rows, (unsigned long long) q4lp_tel.gpu_masked_rows,
+                             (unsigned long long) q_forbid_top1, (unsigned long long) q_mthr_hits,
+                             q4lp_extra_allow.size(), (double) req_lang_mthr, (double) req_lang_margin);
+            }
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                         "experts_streamed=%lld\n",

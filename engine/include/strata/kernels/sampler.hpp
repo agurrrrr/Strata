@@ -27,6 +27,7 @@ struct SamplerParams {
     bool greedy = false;
     const float* logit_bias = nullptr; // optional device array [n_vocab], added BEFORE penalties/filters; -inf bans
     bool gumbel = false;         // STRATA_SPEC_GUMBEL=1: Gumbel-max pick keyed by (seed, counter, token id) - see sampler.cu
+    bool q4lp_strict = false;    // Q4LP strict protected mode (off-path leaves false & untouched)
 };
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
@@ -43,6 +44,13 @@ struct SamplerParams {
 // A verify window's rows need DIFFERENT histories: row t follows the window's drafts 1..t (`penalty_rows`).
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream);
+bool q4lp_mask_head_logits_gpu(float* head_logits, int n_tokens, int n_vocab, int bit_words_u32,
+                               uint64_t policy_cache_key, const uint32_t* host_root_masks_u32, int root_count,
+                               const uint32_t* host_target_bits_u32, const int* row_slots,
+                               const uint32_t* host_custom_masks_u32, int n_custom_rows,
+                               float mthr_delta, float mthr_margin, void* stream);
+bool q4lp_sentinel_guard_and_reset_gpu(int* out, int n_tokens, float mthr_delta, float mthr_margin, void* stream);
+void q4lp_read_and_reset_gpu_telemetry(uint64_t* forbid_top1_blocked, uint64_t* mthr_triggered);
 
 // Host descriptors, one per non-greedy row; history and logit_bias are device pointers. Keep the descriptor array
 // alive until stream completion. Returns false without launching if the split path cannot be used.

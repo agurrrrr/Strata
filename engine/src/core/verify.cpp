@@ -1,3 +1,4 @@
+#include "qwen4_strata_bridge.hpp"
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 // HostGraphLaunch (the graph launched by the calling thread, or by a helper thread so this one can serve the doorbells):
 // CUDA builds and non-gfx906 HIP builds (STRATA_VERIFY_ASYNC_LAUNCH=1 launches from a helper thread; STRATA_LAUNCH_PROBE=1 logs the launch timing).
@@ -5339,12 +5340,38 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);
         return true;
     }
+    const auto* q4lp_win = qwen4::strata_bridge::active_window;
+    if (q4lp_win && (!head_sampling_ || measure || sampling_.logit_bias != nullptr || q4lp_win->states.size() != (size_t) T)) {
+        err = "q4lp: unsupported verify::run path";
+        return false;
+    }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    const bool q4lp_fast_greedy = q4lp_win != nullptr && !sampled && hist_d_ == nullptr &&
+        qwen4::strata_bridge::greedy_fast_path_all_valid(*q4lp_win, (const volatile int32_t*) h_out_, T);
+    if (q4lp_win != nullptr && q4lp_win->telemetry != nullptr) {
+        q4lp_win->telemetry->rows += (uint64_t) T;
+        if (q4lp_fast_greedy) q4lp_win->telemetry->fast_greedy_rows += (uint64_t) T;
+        else q4lp_win->telemetry->gpu_masked_rows += (uint64_t) T;
+    }
+    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || (q4lp_win != nullptr && !q4lp_fast_greedy))) {
         ensure_full_logits(T, false);
         ensure_head_logits(T);
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
+        if (q4lp_win != nullptr) {
+            sp.q4lp_strict = true;
+            int q_slots[16] = {};
+            std::vector<uint32_t> q_custom;
+            int q_ncustom = 0;
+            qwen4::strata_bridge::prepare_window_slots(*q4lp_win, q_slots, q_custom, q_ncustom);
+            const auto& q_roots = qwen4::strata_bridge::get_root_full_masks_u32(*q4lp_win->policy, q4lp_win->extra_allow);
+            const int q_w32 = (int) (q4lp_win->policy->bit_words * 2);
+            const auto* q_tbits = reinterpret_cast<const uint32_t*>(q4lp_win->policy->target_script_bits.data());
+            if (!q4lp_mask_head_logits_gpu(head_logits_, T, (int) n_vocab_, q_w32, q4lp_win->policy_cache_key, q_roots.data(), (int) q4lp_win->policy->dfa.num_roots, q_tbits, q_slots, q_custom.empty() ? nullptr : q_custom.data(), q_ncustom, q4lp_win->mthr_delta, q4lp_win->mthr_margin, cs_)) {
+                err = "q4lp: GPU mask launch failed in run()";
+                return false;
+            }
+        }
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
         bool judged = false;
         if (sampled && (measure || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1)) && T <= kVerifyMaxT) {
@@ -5377,9 +5404,20 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         if (judged) ++spec_windows;
         else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        if (q4lp_win != nullptr && !q4lp_sentinel_guard_and_reset_gpu(m_out_, T, q4lp_win->mthr_delta, q4lp_win->mthr_margin, cs_)) {
+            err = "q4lp: sentinel guard failed in run()";
+            return false;
+        }
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
+        }
+        if (q4lp_win != nullptr) {
+            for (int t = 0; t < T; ++t) {
+                const int32_t picked = ((volatile int32_t*) h_out_)[t];
+                if (picked == -2) { err = "q4lp: non-finite logits in run()"; return false; }
+                if (picked < 0) { err = "q4lp: empty valid support in run()"; return false; }
+            }
         }
     }
     if (measure) {
@@ -7713,7 +7751,48 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    const auto* q4lp_win = qwen4::strata_bridge::active_window;
+    if (q4lp_win != nullptr) {
+        if (!head_sampling_ || sampling_.logit_bias != nullptr || q4lp_win->states.size() != (size_t) T) {
+            err = "q4lp: unsupported pl_finish sampling path";
+            return false;
+        }
+        const bool q4lp_fast_greedy = !sampled && hist_d_ == nullptr &&
+            qwen4::strata_bridge::greedy_fast_path_all_valid(*q4lp_win, (const volatile int32_t*) h_out_, T);
+        if (q4lp_win->telemetry != nullptr) {
+            q4lp_win->telemetry->rows += (uint64_t) T;
+            if (q4lp_fast_greedy) q4lp_win->telemetry->fast_greedy_rows += (uint64_t) T;
+            else q4lp_win->telemetry->gpu_masked_rows += (uint64_t) T;
+        }
+        if (!q4lp_fast_greedy) {
+            ensure_full_logits(T, false);
+            ensure_head_logits(T);
+            SamplerParams sp = sampling_;
+            sp.counter = (uint64_t) last_pos0_;
+            sp.q4lp_strict = true;
+            int q_slots[16] = {};
+            std::vector<uint32_t> q_custom;
+            int q_ncustom = 0;
+            qwen4::strata_bridge::prepare_window_slots(*q4lp_win, q_slots, q_custom, q_ncustom);
+            const auto& q_roots = qwen4::strata_bridge::get_root_full_masks_u32(*q4lp_win->policy, q4lp_win->extra_allow);
+            const int q_w32 = (int) (q4lp_win->policy->bit_words * 2);
+            const auto* q_tbits = reinterpret_cast<const uint32_t*>(q4lp_win->policy->target_script_bits.data());
+            if (!q4lp_mask_head_logits_gpu(head_logits_, T, (int) n_vocab_, q_w32, q4lp_win->policy_cache_key, q_roots.data(), (int) q4lp_win->policy->dfa.num_roots, q_tbits, q_slots, q_custom.empty() ? nullptr : q_custom.data(), q_ncustom, q4lp_win->mthr_delta, q4lp_win->mthr_margin, cs_)) {
+                err = "q4lp: GPU mask launch failed in pl_finish()";
+                return false;
+            }
+            sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+            if (!q4lp_sentinel_guard_and_reset_gpu(m_out_, T, q4lp_win->mthr_delta, q4lp_win->mthr_margin, cs_) || cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = "q4lp: GPU sample/guard failed in pl_finish()";
+                return false;
+            }
+            for (int t = 0; t < T; ++t) {
+                const int32_t picked = ((volatile int32_t*) h_out_)[t];
+                if (picked == -2) { err = "q4lp: non-finite logits in pl_finish"; return false; }
+                if (picked < 0) { err = "q4lp: empty valid support in pl_finish"; return false; }
+            }
+        }
+    } else if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;

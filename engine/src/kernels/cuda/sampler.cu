@@ -1,3 +1,4 @@
+#include "qwen4_gpu_mask.cuh"
 // src/kernels/cuda/sampler.cu - P2.S2: the sampler chain, in llama.cpp's order.
 //
 //     penalties -> top_k -> top_p -> min_p -> temperature -> pick
@@ -181,8 +182,8 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
             const int oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
             if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
         }
-        // A tie between two `-inf` candidates leaves `wi == n_vocab`, and the serial version answered 0.
-        if (lane == 0) out[t] = (wi < n_vocab) ? wi : 0;
+        // Off-path keeps upstream 0; q4lp_strict emits -1 (empty support sentinel) before post-guard.
+        if (lane == 0) out[t] = (wi < n_vocab) ? wi : (p.q4lp_strict ? -1 : 0);
     }
 }
 
@@ -1576,6 +1577,153 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
                                              ring, cap, j, out_id, out_prob,
                                              qrows + (size_t) j * strata::core::kSpecQStride, gate_pick, tscale);
     coupled_check("spec_draft merge");
+}
+
+
+struct Q4lpDevCache {
+    uint32_t* d_roots = nullptr;
+    uint32_t* d_scratch = nullptr;
+    uint32_t* d_tbits = nullptr;
+    int* d_stats = nullptr;                    // [4 * 16]: nf, hv, max_v, max_f (auto-reset on GPU!)
+    unsigned long long* d_telemetry = nullptr; // [2]: forbid_top1_blocked, mthr_triggered
+    uint32_t* h_pin_scratch = nullptr;
+    int cap_words32 = 0;
+    uint64_t cached_policy_key = 0;
+    bool stats_ready = false;
+};
+
+static thread_local Q4lpDevCache g_q4lp_cache[8];
+
+bool q4lp_mask_head_logits_gpu(
+    float* head_logits, int n_tokens, int n_vocab, int bit_words_u32,
+    uint64_t policy_cache_key, const uint32_t* host_root_masks_u32, int root_count,
+    const uint32_t* host_target_bits_u32, const int* row_slots,
+    const uint32_t* host_custom_masks_u32, int n_custom_rows,
+    float mthr_delta, float mthr_margin, void* stream)
+{
+    if (!head_logits || !policy_cache_key || !host_root_masks_u32 || !row_slots ||
+        n_tokens <= 0 || n_tokens > 16 || n_vocab <= 0 || bit_words_u32 <= 0 ||
+        root_count <= 0 || root_count > 4 || n_custom_rows < 0 || n_custom_rows > 16)
+        return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 8) return false;
+    Q4lpDevCache& c = g_q4lp_cache[dev];
+    auto cs = (cudaStream_t) stream;
+
+    if (c.cap_words32 < bit_words_u32) {
+        if (c.d_roots) cudaFree(c.d_roots);
+        if (c.d_scratch) cudaFree(c.d_scratch);
+        if (c.d_tbits) cudaFree(c.d_tbits);
+        if (c.d_stats) cudaFree(c.d_stats);
+        if (c.d_telemetry) cudaFree(c.d_telemetry);
+        if (c.h_pin_scratch) cudaFreeHost(c.h_pin_scratch);
+        c = Q4lpDevCache{};
+        const size_t row_bytes = (size_t) bit_words_u32 * sizeof(uint32_t);
+        if (cudaMalloc((void**) &c.d_roots, 4 * row_bytes) != cudaSuccess ||
+            cudaMalloc((void**) &c.d_scratch, 16 * row_bytes) != cudaSuccess ||
+            cudaMalloc((void**) &c.d_tbits, row_bytes) != cudaSuccess ||
+            cudaMalloc((void**) &c.d_stats, 64 * sizeof(int)) != cudaSuccess ||
+            cudaMalloc((void**) &c.d_telemetry, 2 * sizeof(unsigned long long)) != cudaSuccess ||
+            cudaMemsetAsync(c.d_telemetry, 0, 2 * sizeof(unsigned long long), cs) != cudaSuccess ||
+            cudaHostAlloc((void**) &c.h_pin_scratch, 16 * row_bytes, cudaHostAllocDefault) != cudaSuccess) {
+            return false;
+        }
+        c.cap_words32 = bit_words_u32;
+    }
+
+    // Upload L2-resident root bitsets (<=124 KiB) + target script bits (31 KiB) ONCE per (policy, extra_allow) key!
+    if (c.cached_policy_key != policy_cache_key) {
+        const size_t row_bytes = (size_t) bit_words_u32 * sizeof(uint32_t);
+        if (cudaMemcpyAsync(c.d_roots, host_root_masks_u32, (size_t) root_count * row_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess)
+            return false;
+        if (host_target_bits_u32) {
+            if (cudaMemcpyAsync(c.d_tbits, host_target_bits_u32, row_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess)
+                return false;
+        }
+        c.cached_policy_key = policy_cache_key;
+    }
+
+    // Initialize d_stats ONCE; subsequent steps auto-reset inside q4lp_sentinel_guard_and_reset_kernel (0 PCIe)!
+    if (!c.stats_ready) {
+        static const int h_init[64] = {
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            (int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),
+            (int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),
+            (int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),
+            (int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),
+            (int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),
+            (int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),
+            (int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),
+            (int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu),(int)(0xff800000u ^ 0x7fffffffu)
+        };
+        if (cudaMemcpyAsync(c.d_stats, h_init, sizeof(h_init), cudaMemcpyHostToDevice, cs) != cudaSuccess)
+            return false;
+        c.stats_ready = true;
+    }
+
+    // Copy ONLY rare custom rows (<1% of decode steps: mid-UTF-8 scalar or final 3 tokens) via pinned async staging!
+    if (n_custom_rows > 0) {
+        if (!host_custom_masks_u32) return false;
+        const size_t bytes = (size_t) n_custom_rows * (size_t) bit_words_u32 * sizeof(uint32_t);
+        std::memcpy(c.h_pin_scratch, host_custom_masks_u32, bytes);
+        if (cudaMemcpyAsync(c.d_scratch, c.h_pin_scratch, bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+            c.stats_ready = false;
+            return false;
+        }
+    }
+
+    q4lp_gpu::Q4lpRowSlots slots{};
+    for (int t = 0; t < n_tokens; ++t) slots.slot[t] = row_slots[t];
+
+    const dim3 grid(61, (unsigned) n_tokens);
+    q4lp_gpu::q4lp_mask_and_stats_indexed_kernel<<<grid, 256, 0, cs>>>(
+        head_logits, n_vocab, bit_words_u32, c.d_roots, c.d_scratch, slots,
+        c.d_stats, c.d_stats + 16, c.d_stats + 32, c.d_stats + 48);
+    if (mthr_delta > 0.0f && host_target_bits_u32) {
+        q4lp_gpu::q4lp_mthr_boost_indexed_kernel<<<dim3(32, (unsigned) n_tokens), 256, 0, cs>>>(
+            head_logits, n_vocab, bit_words_u32, c.d_roots, c.d_scratch, slots,
+            c.d_tbits, c.d_stats + 32, c.d_stats + 48, mthr_delta, mthr_margin);
+    }
+    if (cudaGetLastError() != cudaSuccess) { c.stats_ready = false; return false; }
+    return true;
+}
+
+bool q4lp_sentinel_guard_and_reset_gpu(int* out, int n_tokens, float mthr_delta, float mthr_margin, void* stream)
+{
+    if (!out || n_tokens <= 0 || n_tokens > 16) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 8) return false;
+    Q4lpDevCache& c = g_q4lp_cache[dev];
+    if (!c.d_stats) return false;
+    auto cs = (cudaStream_t) stream;
+    q4lp_gpu::q4lp_sentinel_guard_and_reset_kernel<<<1, 32, 0, cs>>>(
+        out, n_tokens, c.d_stats, c.d_stats + 16, c.d_stats + 32, c.d_stats + 48,
+        mthr_delta, mthr_margin, c.d_telemetry);
+    if (cudaGetLastError() != cudaSuccess) { c.stats_ready = false; return false; }
+    return true;
+}
+
+void q4lp_read_and_reset_gpu_telemetry(uint64_t* forbid_top1_blocked, uint64_t* mthr_triggered)
+{
+    uint64_t tot_forbid = 0, tot_mthr = 0;
+    int orig_dev = -1;
+    (void) cudaGetDevice(&orig_dev);
+    for (int d = 0; d < 8; ++d) {
+        if (!g_q4lp_cache[d].d_telemetry) continue;
+        if (cudaSetDevice(d) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+        unsigned long long h[2] = {0, 0};
+        if (cudaMemcpy(h, g_q4lp_cache[d].d_telemetry, sizeof(h), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            tot_forbid += (uint64_t) h[0];
+            tot_mthr += (uint64_t) h[1];
+            (void) cudaMemset(g_q4lp_cache[d].d_telemetry, 0, sizeof(h));
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    if (orig_dev >= 0) (void) cudaSetDevice(orig_dev);
+    if (forbid_top1_blocked) *forbid_top1_blocked = tot_forbid;
+    if (mthr_triggered) *mthr_triggered = tot_mthr;
 }
 
 }  // namespace strata::kernels
